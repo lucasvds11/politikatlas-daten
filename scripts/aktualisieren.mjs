@@ -319,6 +319,145 @@ const jobWeltbank = (id) => async () => {
   return { [`v1/weltbank/${id}.json`]: body("weltbank", { preset: id, indikator: p.code, einheit: p.einheit, laender }) };
 };
 
+// ---------- Migration (Eurostat, Jahreswerte) ----------
+// Zuzüge: migr_imm1ctz (Einwanderung nach Staatsangehörigkeit), Fortzüge: migr_emi1ctz.
+// Gezählt wird nach EU-Definition (Verordnung 862/2007): Umzug mit Aufenthalt von mindestens
+// 12 Monaten, Deutsche, die zurückkehren, eingeschlossen. Deshalb kleiner als die Zuzüge
+// der Wanderungsstatistik von Destatis, die jede Anmeldung zählt.
+// Herkunft nach Staatsangehörigkeit (nicht nach letztem Wohnsitzland): beantwortet eher
+// "woher kommen die Menschen", z. B. Syrer, die über die Türkei kommen, zählen als Syrien.
+// Nur für Deutschland: Für die EU als Ganzes gibt Eurostat keine Aufschlüsselung nach Land,
+// und mehrere Staaten (u. a. PL, PT, DK, IE) melden sie nicht vollständig.
+// Destatis (GENESIS 12711-0006) wäre aktueller, verlangt aber ein Konto (GAST-Zugang: HTTP 401).
+//
+// v1/migration.json:
+// { quelle, datensaetze: {zuzuege, fortzuege}, einheit: "Personen", stand: "<ISO, Eurostat-Aktualisierung>",
+//   reihen: { DE: { name, zuzuege: {"2024": n, …}, fortzuege: {…}, auslaender: {…}, geschaetzt: ["2024", …] },
+//             EU27_2020: { … } },
+//   herkunft: { DE: { jahr: "2024", gesamt, auslaender, deutsche, unbekannt, staatenlos,
+//                     laender: [{ code: "UA" (ISO 3166-1 alpha-2), name: "Ukraine", wert: n }, …] } } }
+// laender ist absteigend nach wert sortiert und enthält nur einzelne Staaten (keine Kontinente/Summen).
+const MIGRATION_SEIT = 2009; // Deutschland: Zeitreihenbruch 2009, davor nicht vergleichbar
+const MIGRATION_FILTER = "age=TOTAL&sex=T&agedef=COMPLET&unit=NR";
+// Eurostat weicht hier von ISO 3166-1 ab
+const EUROSTAT_ISO = { EL: "GR", UK: "GB" };
+// Eurostat-Bezeichnungen (lang=DE), die nicht deutsch oder falsch gebeugt sind (nach ISO-Code)
+const NAMEN_DE = { GB: "Vereinigtes Königreich", AE: "Vereinigte Arabische Emirate", MM: "Myanmar" };
+
+/** Eurostat-JSON-stat in Zugriff nach Dimensionen zerlegen */
+function eurostatWuerfel(js) {
+  const ids = js.id ?? [];
+  const schritt = new Array(ids.length);
+  let s = 1;
+  for (let i = ids.length - 1; i >= 0; i--) { schritt[i] = s; s *= js.size[i]; }
+  const index = Object.fromEntries(ids.map((d) => [d, indexKarte(js.dimension[d].category)]));
+  return {
+    index,
+    label: (d, code) => js.dimension[d]?.category?.label?.[code] ?? code,
+    // wert({ geo: "DE", time: "2024", citizen: "TOTAL" }), fehlende Dimensionen haben Größe 1
+    wert(koord) {
+      let pos = 0;
+      for (let i = 0; i < ids.length; i++) {
+        const k = koord[ids[i]];
+        const idx = k === undefined ? 0 : index[ids[i]][k];
+        if (idx === undefined) return null;
+        pos += idx * schritt[i];
+      }
+      return js.value?.[pos] ?? null;
+    },
+    status: (koord) => {
+      let pos = 0;
+      for (let i = 0; i < ids.length; i++) pos += (koord[ids[i]] === undefined ? 0 : index[ids[i]][koord[ids[i]]]) * schritt[i];
+      return js.status?.[pos] ?? "";
+    },
+  };
+}
+
+const eurostatMigration = async (dataset, filter) => {
+  const url = `https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/${dataset}?format=JSON&lang=DE&${MIGRATION_FILTER}&${filter}`;
+  const js = JSON.parse(await holeText(url, { timeout: 90000 }));
+  if (!js.id?.includes("time") || !js.id?.includes("geo")) throw new Error(`Unerwartetes Eurostat-Format (${dataset})`);
+  return { js, w: eurostatWuerfel(js) };
+};
+
+/** Zugewanderte nach Deutschland je Staatsangehörigkeit in einem Jahr */
+async function herkunftDeutschland(jahr) {
+  const h = await eurostatMigration("migr_imm1ctz", `geo=DE&time=${jahr}`);
+  const hw = (citizen) => h.w.wert({ geo: "DE", time: jahr, citizen });
+  const laender = [];
+  for (const code of Object.keys(h.w.index.citizen)) {
+    // Nur einzelne Staaten: zweistellige Codes. Summen (EU27_2020_FOR, ASI, …) und Deutschland selbst raus.
+    if (!/^[A-Z]{2}$/.test(code) || code === "DE") continue;
+    const wert = hw(code);
+    // Eine echte 0 bleibt drin (z. B. Monaco), nur fehlende Werte fallen weg
+    if (wert === null || wert < 0) continue;
+    const iso = EUROSTAT_ISO[code] ?? code;
+    const name = NAMEN_DE[iso] ?? h.w.label("citizen", code).replace(/\*+$/, "").trim();
+    laender.push({ code: iso, name, wert });
+  }
+  laender.sort((a, b) => b.wert - a.wert);
+
+  const auslaender = hw("FOR_STLS");
+  const summe = laender.reduce((s, l) => s + l.wert, 0);
+  if (laender.length < 100) throw new Error(`Migration ${jahr}: nur ${laender.length} Herkunftsländer`);
+  // Die Länder sollten (fast) alle Ausländer abdecken, sonst ist die Aufteilung unvollständig
+  if (!auslaender || summe < auslaender * 0.9 || summe > auslaender * 1.02) throw new Error(`Migration ${jahr}: Länder ergeben ${summe} statt ${auslaender}`);
+  return { jahr, gesamt: hw("TOTAL"), auslaender, deutsche: hw("NAT"), unbekannt: hw("UNK"), staatenlos: hw("STLS"), laender };
+}
+
+export async function jobMigration() {
+  const zeit = `geo=DE&geo=EU27_2020&sinceTimePeriod=${MIGRATION_SEIT}`;
+  const [zu, fort] = await Promise.all([
+    eurostatMigration("migr_imm1ctz", `${zeit}&citizen=TOTAL&citizen=FOR_STLS`),
+    eurostatMigration("migr_emi1ctz", `${zeit}&citizen=TOTAL`),
+  ]);
+
+  const reihen = {};
+  for (const [geo, name] of [["DE", "Deutschland"], ["EU27_2020", "EU"]]) {
+    const r = { name, zuzuege: {}, fortzuege: {}, auslaender: {}, geschaetzt: [] };
+    for (const t of Object.keys(zu.w.index.time).sort()) {
+      const v = zu.w.wert({ geo, time: t, citizen: "TOTAL" });
+      if (v === null) continue;
+      r.zuzuege[t] = v;
+      const a = zu.w.wert({ geo, time: t, citizen: "FOR_STLS" });
+      if (a !== null) r.auslaender[t] = a;
+      // e = geschätzt, p = vorläufig
+      if (/[ep]/.test(zu.w.status({ geo, time: t, citizen: "TOTAL" }))) r.geschaetzt.push(t);
+    }
+    for (const t of Object.keys(fort.w.index.time).sort()) {
+      const v = fort.w.wert({ geo, time: t, citizen: "TOTAL" });
+      if (v !== null) r.fortzuege[t] = v;
+    }
+    reihen[geo] = r;
+  }
+
+  // Plausibel? Deutschland hatte seit 2009 nie unter 200.000 oder über 5 Mio. Zuzüge im Jahr.
+  const de = reihen.DE.zuzuege;
+  const jahreDE = Object.keys(de).sort();
+  const letztesJahr = jahreDE.at(-1);
+  if (jahreDE.length < 5 || !letztesJahr) throw new Error("Migration: zu wenige Jahre für Deutschland");
+  if (de[letztesJahr] < 200_000 || de[letztesJahr] > 5_000_000) throw new Error(`Migration: unplausibler Wert ${de[letztesJahr]} für ${letztesJahr}`);
+  const eu = reihen.EU27_2020.zuzuege;
+  if (eu[letztesJahr] !== undefined && eu[letztesJahr] <= de[letztesJahr]) throw new Error("Migration: EU-Summe kleiner als Deutschland");
+
+  // Herkunft: alle Staatsangehörigkeiten für Deutschland im neuesten Jahr. Ist die Aufteilung
+  // dafür noch unvollständig, das Jahr davor nehmen.
+  const herkunft = await herkunftDeutschland(letztesJahr).catch(async (e) => {
+    console.warn(`${e.message} – nehme ${Number(letztesJahr) - 1}`);
+    return herkunftDeutschland(String(Number(letztesJahr) - 1));
+  });
+
+  return {
+    "v1/migration.json": body("eurostat", {
+      datensaetze: { zuzuege: "migr_imm1ctz", fortzuege: "migr_emi1ctz" },
+      einheit: "Personen",
+      stand: zu.js.updated ?? null,
+      reihen,
+      herkunft: { DE: herkunft },
+    }),
+  };
+}
+
 // abgeordnetenwatch steht hinter einem CDN, das Anfragen aus Rechenzentren (z. B. GitHub Actions)
 // zeitweise mit 403 abweist. Deshalb: Parlament und Wahlperiode aus dem letzten Lauf merken, sodass
 // normalerweise nur eine Anfrage nötig ist, und bei 403 mit Pause wiederholen.
@@ -1154,6 +1293,7 @@ function jobs() {
   liste.push({ id: "parlament", quelle: "bundestagStammdaten", alleMinuten: 720, run: jobParlament });
   liste.push({ id: "wahlen", quelle: "wikipedia", alleMinuten: 360, run: jobWahlen });
   liste.push({ id: "laender", quelle: "eurostatRegional", alleMinuten: 360, run: jobLaender });
+  liste.push({ id: "migration", quelle: "eurostat", alleMinuten: 720, run: jobMigration, signatur: `migration-1?${MIGRATION_FILTER}&seit=${MIGRATION_SEIT}` });
   if (process.env.DIP_KEY) liste.push({ id: "dip", quelle: "dip", alleMinuten: 360, run: jobDip });
   return liste;
 }
@@ -1169,7 +1309,7 @@ function statischeDateien() {
         "v1/nachrichten/index.json", "v1/nachrichten/{feed}.json", "v1/faktenchecks.json",
         "v1/spenden/index.json", "v1/spenden/{jahr}.json", "v1/eurostat/index.json", "v1/eurostat/{preset}.json",
         "v1/weltbank/index.json", "v1/weltbank/{preset}.json", "v1/abgeordnetenwatch/bundestag.json", "v1/dip/ordnungsrufe.json", "v1/parlament.json",
-        "v1/laender.json", "v1/wahlen.json", "v1/hinweis.json",
+        "v1/laender.json", "v1/wahlen.json", "v1/migration.json", "v1/hinweis.json",
       ],
     }),
     "v1/nachrichten/index.json": j({ feeds: Object.entries(FEEDS).map(([id, f]) => ({ id, name: f.name, url: f.seite })) }),
