@@ -30,6 +30,7 @@ const QUELLEN = {
   wikipedia: { name: "Wikipedia", url: "https://de.wikipedia.org/", lizenz: "CC BY-SA 4.0", lizenzUrl: "https://creativecommons.org/licenses/by-sa/4.0/deed.de" },
   eurostatRegional: { name: "Eurostat – Regionalstatistik (NUTS 1)", url: "https://ec.europa.eu/eurostat/web/regions/database", lizenz: null, lizenzUrl: null },
   politikatlas: { name: "Politikatlas", url: "https://politikatlas.com", lizenz: null, lizenzUrl: null },
+  lobbyregister: { name: "Deutscher Bundestag – Lobbyregister", url: "https://www.lobbyregister.bundestag.de", lizenz: null, lizenzUrl: null },
 };
 
 const FEEDS = {
@@ -64,12 +65,12 @@ const warte = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // Wiederholt bei vorübergehenden Fehlern: Netzwerkfehler, Zeitüberschreitung, HTTP 429 und 5xx.
 // Mit wiederhole403 auch bei 403, weil manche CDNs Anfragen aus Rechenzentren zeitweise abweisen.
-async function holeText(url, { timeout = 30000, accept = "*/*", versuche = 2, wiederhole403 = false } = {}) {
+async function holeText(url, { timeout = 30000, accept = "*/*", versuche = 2, wiederhole403 = false, kopf = {} } = {}) {
   for (let versuch = 1; ; versuch++) {
     let res;
     try {
       res = await fetch(url, {
-        headers: { "user-agent": UA, accept, "accept-language": "de-DE,de;q=0.9" },
+        headers: { "user-agent": UA, accept, "accept-language": "de-DE,de;q=0.9", ...kopf },
         signal: AbortSignal.timeout(timeout),
       });
     } catch (e) {
@@ -463,10 +464,11 @@ export async function jobMigration() {
 // normalerweise nur eine Anfrage nötig ist, und bei 403 mit Pause wiederholen.
 const AW_IDS = join(CACHE, "abgeordnetenwatch_ids.json");
 
-async function jobAbgeordnetenwatch() {
-  const aw = async (pfad) => JSON.parse(await holeText(`https://www.abgeordnetenwatch.de/api/v2/${pfad}`,
-    { accept: "application/json", versuche: 4, wiederhole403: true }));
+const aw = async (pfad) => JSON.parse(await holeText(`https://www.abgeordnetenwatch.de/api/v2/${pfad}`,
+  { accept: "application/json", versuche: 4, wiederhole403: true, timeout: 60000 }));
 
+/** Parlamente, Bundestag und aktuelle Wahlperiode bei abgeordnetenwatch (aus dem Zwischenspeicher, monatlich geprüft) */
+async function awPeriode() {
   let gemerkt = null;
   try { gemerkt = JSON.parse(await readFile(AW_IDS, "utf8")); } catch { /* erster Lauf */ }
 
@@ -484,7 +486,11 @@ async function jobAbgeordnetenwatch() {
     if (!aktuell) throw new Error("Keine Wahlperiode gefunden");
     await schreibe(CACHE, "abgeordnetenwatch_ids.json", JSON.stringify({ parlamente, bundestag: bt, wahlperiode: aktuell, geprueft: new Date().toISOString() }));
   }
+  return { parlamente, bt, aktuell };
+}
 
+async function jobAbgeordnetenwatch() {
+  const { parlamente, bt, aktuell } = await awPeriode();
   const abstimmungen = (await aw(`polls?field_legislature=${aktuell.id}&sort_by=field_poll_date&sort_direction=desc&range_end=100`)).data ?? [];
   return {
     "v1/abgeordnetenwatch/bundestag.json": body("abgeordnetenwatch", {
@@ -1250,6 +1256,491 @@ async function jobLaender() {
   };
 }
 
+// ---------- Gesetze verfolgen (DIP, braucht DIP_KEY) ----------
+// v1/gesetze.json:
+// { quelle, wahlperiode, stand, gesetze: [{ id, titel, abstract, beratungsstand, stufe, status, initiative: [],
+//   sachgebiete: [], zustimmung, datum, aktualisiert, verkuendet: { datum, fundstelle } | null, inkrafttreten,
+//   schritte: [{ datum, art, organ, beschluss, link }] }] }
+// stufe: 1 eingebracht, 2 im Bundestag beraten, 3 vom Bundestag beschlossen, 4 im Bundesrat, 5 verkündet
+// status: "laufend" | "verkuendet" | "gescheitert" | "erledigt"
+// Die Schritte kommen aus den Vorgangspositionen. Sie werden nur für Vorgänge neu geholt, deren
+// "aktualisiert" sich seit dem letzten Lauf geändert hat, und je Lauf höchstens GESETZE_BUDGET.
+const GESETZE_BUDGET = 250;
+
+const dipHole = async (pfad, params) => {
+  const q = new URLSearchParams({ format: "json", apikey: process.env.DIP_KEY, ...params });
+  const d = JSON.parse(await holeText(`https://search.dip.bundestag.de/api/v1/${pfad}?${q}`, { timeout: 60000, versuche: 3 }));
+  if (!Array.isArray(d.documents)) throw new Error("Ungültige DIP-Antwort");
+  return d;
+};
+
+async function dipAlle(pfad, params, maxSeiten = 30) {
+  const alle = [];
+  let cursor = "";
+  for (let seite = 0; seite < maxSeiten; seite++) {
+    const d = await dipHole(pfad, cursor ? { ...params, cursor } : params);
+    alle.push(...d.documents);
+    if (!d.cursor || d.cursor === cursor || d.documents.length === 0) break;
+    cursor = d.cursor;
+  }
+  return alle;
+}
+
+function gesetzSchritte(positionen) {
+  // "gang" markiert die wichtigen Stationen im Vorgangsablauf. Fehlt die Markierung ganz, alle nehmen.
+  const mitGang = positionen.some((p) => p.gang === true);
+  return positionen
+    .filter((p) => !mitGang || p.gang === true)
+    .map((p) => ({
+      datum: p.datum ?? null,
+      art: String(p.vorgangsposition ?? p.titel ?? "").trim(),
+      organ: p.zuordnung ?? null,
+      beschluss: (p.beschlussfassung ?? []).map((b) => b.beschlusstenor).filter(Boolean).join("; ") || null,
+      link: p.fundstelle?.pdf_url ? sicheresLink(p.fundstelle.pdf_url, "https://dip.bundestag.de/") : null,
+    }))
+    .filter((s) => s.art && s.datum)
+    .sort((a, b) => (a.datum < b.datum ? -1 : a.datum > b.datum ? 1 : 0));
+}
+
+function gesetzStand(v, schritte) {
+  const b = String(v.beratungsstand ?? "").toLowerCase();
+  const verkuendet = (v.verkuendung?.length ?? 0) > 0 || (/verkündet/.test(b) && !/nicht verkündet/.test(b));
+  const bt = schritte.filter((s) => s.organ === "BT");
+  const beschluss = bt.find((s) => /3\.\s*beratung|schlussabstimmung/i.test(s.art));
+  const beschlossen = !!beschluss || /angenommen|bundesrat hat|vermittlung|einspruch|zustimmung versagt/.test(b);
+  const imBundesrat = beschlossen && (
+    schritte.some((s) => s.organ === "BR" && /durchgang/i.test(s.art) && (!beschluss || s.datum >= beschluss.datum)) ||
+    /bundesrat hat|vermittlung|einspruch|zustimmung versagt/.test(b));
+  const beraten = bt.some((s) => /beratung|beschlussempfehlung/i.test(s.art)) || /überwiesen|beschlussempfehlung/.test(b);
+  const stufe = verkuendet ? 5 : imBundesrat ? 4 : beschlossen ? 3 : beraten ? 2 : 1;
+
+  let status = "laufend";
+  if (verkuendet) status = "verkuendet";
+  else if (/abgelehnt|zustimmung versagt|nicht verkündet|unvereinbar|nichtig/.test(b)) status = "gescheitert";
+  else if (/erledigt|zurückgezogen|ablauf der wahlperiode|abgeschlossen/.test(b)) status = "erledigt";
+  return { stufe, status };
+}
+
+async function jobGesetze() {
+  // Aktuelle Wahlperiode: die höchste unter den zuletzt aktualisierten Gesetzgebungsvorgängen
+  const probe = await dipHole("vorgang", { "f.vorgangstyp": "Gesetzgebung" });
+  const perioden = probe.documents.map((x) => Number(x.wahlperiode)).filter(Number.isFinite);
+  if (!perioden.length) throw new Error("Keine Gesetzgebungsvorgänge gefunden");
+  const wp = Math.max(...perioden);
+
+  const vorgaenge = await dipAlle("vorgang", { "f.vorgangstyp": "Gesetzgebung", "f.wahlperiode": String(wp) });
+  if (vorgaenge.length < 10) throw new Error(`Nur ${vorgaenge.length} Gesetzgebungsvorgänge in Wahlperiode ${wp}`);
+
+  const vorher = await vorherigeAusCache("gesetze", "v1/gesetze.json");
+  const alt = new Map((vorher?.wahlperiode === wp ? vorher.gesetze : []).map((g) => [g.id, g]));
+
+  // Erst die zuletzt geänderten, damit Bewegung zuerst ankommt
+  const reihenfolge = [...vorgaenge].sort((a, b) => String(b.aktualisiert ?? "").localeCompare(String(a.aktualisiert ?? "")));
+  const zuHolen = reihenfolge.filter((v) => alt.get(String(v.id))?.aktualisiert !== (v.aktualisiert ?? null)).slice(0, GESETZE_BUDGET);
+  const neueSchritte = new Map();
+  await pool(zuHolen, 3, async (v) => {
+    try {
+      neueSchritte.set(String(v.id), gesetzSchritte(await dipAlle("vorgangsposition", { "f.vorgang": String(v.id) }, 4)));
+    } catch (e) {
+      console.warn(`Gesetz ${v.id}: ${e.message}`);
+    }
+  });
+
+  const gesetze = reihenfolge.map((v) => {
+    const id = String(v.id);
+    const bisher = alt.get(id);
+    const frisch = neueSchritte.has(id);
+    const schritte = frisch ? neueSchritte.get(id) : (bisher?.schritte ?? []);
+    const { stufe, status } = gesetzStand(v, schritte);
+    const verk = v.verkuendung?.[0];
+    return {
+      id,
+      titel: String(v.titel ?? "").trim(),
+      abstract: v.abstract ? String(v.abstract).trim().slice(0, 1200) : null,
+      beratungsstand: v.beratungsstand ?? null,
+      stufe,
+      status,
+      initiative: v.initiative ?? [],
+      sachgebiete: v.sachgebiet ?? [],
+      zustimmung: (v.zustimmungsbeduerftigkeit ?? []).some((z) => /^ja/i.test(z)) ? true
+        : (v.zustimmungsbeduerftigkeit ?? []).some((z) => /^nein/i.test(z)) ? false : null,
+      datum: v.datum ?? null,
+      // Nur wenn die Schritte zu diesem Stand passen, sonst beim nächsten Lauf erneut holen
+      aktualisiert: frisch || bisher?.aktualisiert === (v.aktualisiert ?? null) ? (v.aktualisiert ?? null) : (bisher?.aktualisiert ?? null),
+      verkuendet: verk ? { datum: verk.verkuendungsdatum ?? verk.ausfertigungsdatum ?? null, fundstelle: verk.fundstelle ?? null } : null,
+      inkrafttreten: v.inkrafttreten?.[0]?.datum ?? null,
+      schritte,
+    };
+  }).filter((g) => g.titel);
+
+  return { "v1/gesetze.json": body("dip", { wahlperiode: wp, stand: new Date().toISOString(), gesetze }) };
+}
+
+// ---------- Wahlkreise (Bundeswahlleiterin) ----------
+// v1/wahlkreise.json: { quelle, wahl, stand, wahlkreise: [{ nr, name, land }], kreise: ["Kreisname", …],
+//   orte: [["Gemeinde", kreisIndex, "PLZ der Gemeindeverwaltung", [Wahlkreisnummern]], …] }
+// Die App lädt immer die ganze Datei und sucht auf dem Gerät. So erfährt niemand, wo jemand wohnt.
+
+async function wahlkreisCsvUrl(jahr) {
+  const seite = `https://www.bundeswahlleiterin.de/bundestagswahlen/${jahr}/wahlkreiseinteilung/downloads.html`;
+  const html = await holeText(seite, { timeout: 60000 });
+  const m = /href="([^"]*btw\d{2}_wkr_gemeinden_[^"]*utf8\.csv)"/i.exec(html);
+  const link = m ? sicheresLink(entit(m[1]), seite) : null;
+  if (!link) throw new Error(`Keine Gemeindedatei für ${jahr} gefunden`);
+  return link;
+}
+
+async function jobWahlkreise() {
+  const parlament = await vorherigeAusCache("parlament", "v1/parlament.json");
+  const jahr = parlament?.direktmandate?.wahljahr ?? 2025;
+  const csv = await holeText(await wahlkreisCsvUrl(jahr), { timeout: 90000 });
+  const zeilen = csv.replace(/^﻿/, "").split(/\r?\n/);
+  const k = zeilen.findIndex((z) => z.startsWith("Wahlkreis-Nr;"));
+  if (k < 0) throw new Error("Gemeindedatei ohne Kopfzeile");
+  const sp = zeilen[k].split(";");
+  const i = (n) => {
+    const x = sp.indexOf(n);
+    if (x < 0) throw new Error(`Spalte ${n} fehlt`);
+    return x;
+  };
+  const [iNr, iBez, iLand, iRb, iKr, iVb, iGem, iLandname, iKreis, iName, iPlz] =
+    ["Wahlkreis-Nr", "Wahlkreis-Bez", "RGS_Land", "RGS_RegBez", "RGS_Kreis", "RGS_GemVerband", "RGS_Gemeinde", "Landname", "Kreisname", "Gemeindename", "PLZ-GemVerwaltung"].map(i);
+
+  const wahlkreise = new Map();
+  const orte = new Map();
+  const kreise = [];
+  const kreisIndex = new Map();
+  for (const z of zeilen.slice(k + 1)) {
+    const f = z.split(";");
+    const nr = Number(f[iNr]);
+    if (!Number.isFinite(nr) || nr <= 0) continue;
+    if (!wahlkreise.has(nr)) wahlkreise.set(nr, { nr, name: f[iBez], land: f[iLandname] });
+    const schluessel = [f[iLand], f[iRb], f[iKr], f[iVb], f[iGem]].join("");
+    let ort = orte.get(schluessel);
+    if (!ort) {
+      const kreis = f[iKreis].replace(/,\s*(Stadt|Landkreis|Kreis|kreisfreie Stadt)$/i, "").trim();
+      if (!kreisIndex.has(kreis)) { kreisIndex.set(kreis, kreise.length); kreise.push(kreis); }
+      const name = f[iName].replace(/,\s*[^,]*$/, "").trim() || f[iName];
+      ort = [name, kreisIndex.get(kreis), f[iPlz] || "", []];
+      orte.set(schluessel, ort);
+    }
+    if (!ort[3].includes(nr)) ort[3].push(nr);
+  }
+  if (wahlkreise.size < 290 || orte.size < 9000) throw new Error(`Unplausibel: ${wahlkreise.size} Wahlkreise, ${orte.size} Gemeinden`);
+
+  return {
+    "v1/wahlkreise.json": body("bundeswahlleiterin", {
+      wahl: jahr,
+      stand: new Date().toISOString().slice(0, 10),
+      wahlkreise: [...wahlkreise.values()].sort((a, b) => a.nr - b.nr),
+      kreise,
+      orte: [...orte.values()],
+    }),
+  };
+}
+
+// ---------- Abgeordnete und ihr Abstimmungsverhalten (abgeordnetenwatch) ----------
+// v1/abgeordnete/bundestag.json:
+// { quelle, wahlperiode: { id, label }, stand,
+//   abstimmungen: [{ id, titel, datum, angenommen, url }]   (neueste zuerst)
+//   abgeordnete: [{ id, politiker, name, fraktion, wahlkreis, wahlkreisName, liste, listenplatz, mandat, seit, url, stimmen }] }
+// stimmen: ein Zeichen je Abstimmung in derselben Reihenfolge wie "abstimmungen":
+//   j = ja, n = nein, e = enthalten, a = nicht abgegeben, - = (noch) kein Mandat
+//   Großbuchstabe = anders als die Mehrheit der eigenen Fraktion
+// Stimmen je Abstimmung werden zwischengespeichert, abgeschlossene Abstimmungen ändern sich nicht.
+const AW_STIMMEN = join(CACHE, "abgeordnetenwatch_stimmen.json");
+const STIMMEN_BUDGET = 40;
+
+const STIMM_CODE = { yes: "j", no: "n", abstain: "e", no_show: "a" };
+
+async function jobAbgeordnete() {
+  const { aktuell } = await awPeriode();
+  const heute = new Date().toISOString().slice(0, 10);
+
+  const mandate = (await aw(`candidacies-mandates?parliament_period=${aktuell.id}&type=mandate&range_end=1000`)).data ?? [];
+  if (mandate.length < 500) throw new Error(`Nur ${mandate.length} Mandate`);
+  const polls = (await aw(`polls?field_legislature=${aktuell.id}&sort_by=field_poll_date&sort_direction=desc&range_end=300`)).data ?? [];
+
+  let cache = {};
+  try { cache = JSON.parse(await readFile(AW_STIMMEN, "utf8")); } catch { /* erster Lauf */ }
+  // Junge Abstimmungen täglich nachladen, falls abgeordnetenwatch noch nicht alle Stimmen hatte
+  const faellig = polls.filter((p) => {
+    const c = cache[p.id];
+    if (!c) return true;
+    const jung = Date.now() - Date.parse(p.field_poll_date ?? heute) < 14 * 864e5;
+    return jung && Date.now() - Date.parse(c.geholt) > 20 * 3600e3;
+  }).slice(0, STIMMEN_BUDGET);
+
+  for (const p of faellig) {
+    try {
+      const votes = (await aw(`votes?poll=${p.id}&range_end=1000`)).data ?? [];
+      const stimmen = {};
+      const proFraktion = new Map();
+      for (const v of votes) {
+        const code = STIMM_CODE[v.vote];
+        if (!code || !v.mandate?.id) continue;
+        stimmen[v.mandate.id] = code;
+        if (code === "a") continue;
+        const f = fraktionKurz(v.fraction?.label?.replace(/\s*\(.*$/, "")) ?? "Fraktionslos";
+        if (!proFraktion.has(f)) proFraktion.set(f, { j: 0, n: 0, e: 0 });
+        proFraktion.get(f)[code]++;
+      }
+      const mehrheit = {};
+      for (const [f, z] of proFraktion) mehrheit[f] = Object.entries(z).sort((a, b) => b[1] - a[1])[0][0];
+      const fraktionVon = {};
+      for (const v of votes) {
+        if (v.mandate?.id) fraktionVon[v.mandate.id] = fraktionKurz(v.fraction?.label?.replace(/\s*\(.*$/, "")) ?? "Fraktionslos";
+      }
+      if (votes.length) cache[p.id] = { geholt: new Date().toISOString(), stimmen, mehrheit, fraktion: fraktionVon };
+      await warte(300);
+    } catch (e) {
+      console.warn(`Stimmen ${p.id}: ${e.message}`);
+      break; // CDN sperrt wohl gerade, beim nächsten Lauf weiter
+    }
+  }
+  await schreibe(CACHE, "abgeordnetenwatch_stimmen.json", JSON.stringify(cache));
+
+  const abstimmungen = polls.filter((p) => cache[p.id]);
+  const abgeordnete = mandate
+    .filter((m) => !m.end_date || m.end_date >= heute)
+    .map((m) => {
+      const ed = m.electoral_data ?? {};
+      const wk = /^(\d+)\s*-\s*(.*?)\s*\(/.exec(ed.constituency?.label ?? "");
+      const liste = /^Landesliste\s+(.*?)\s*\(/.exec(ed.electoral_list?.label ?? "")?.[1] ?? null;
+      const mitglied = (m.fraction_membership ?? []).find((f) => !f.valid_until) ?? m.fraction_membership?.at(-1);
+      const stimmen = abstimmungen.map((p) => {
+        const c = cache[p.id];
+        const code = c.stimmen[m.id];
+        if (!code) return "-";
+        const eigene = c.fraktion?.[m.id];
+        const abweichung = code !== "a" && eigene && eigene !== "Fraktionslos" && c.mehrheit[eigene] && c.mehrheit[eigene] !== code;
+        return abweichung ? code.toUpperCase() : code;
+      }).join("");
+      return {
+        id: m.id,
+        politiker: m.politician?.id ?? null,
+        name: m.politician?.label ?? m.label.replace(/\s*\(.*$/, ""),
+        fraktion: fraktionKurz(mitglied?.fraction?.label?.replace(/\s*\(.*$/, "")) ?? "Fraktionslos",
+        wahlkreis: wk ? Number(wk[1]) : null,
+        wahlkreisName: wk ? wk[2] : null,
+        liste,
+        listenplatz: ed.list_position ?? null,
+        mandat: ed.mandate_won ?? null,
+        seit: m.start_date ?? null,
+        url: m.politician?.abgeordnetenwatch_url ? sicheresLink(m.politician.abgeordnetenwatch_url, "https://www.abgeordnetenwatch.de/") : null,
+        stimmen,
+      };
+    })
+    .sort((a, b) => a.name.localeCompare(b.name, "de"));
+
+  return {
+    "v1/abgeordnete/bundestag.json": body("abgeordnetenwatch", {
+      wahlperiode: { id: aktuell.id, label: aktuell.label },
+      stand: new Date().toISOString(),
+      abstimmungen: abstimmungen.map((p) => ({
+        id: p.id, titel: p.label, datum: p.field_poll_date ?? null, angenommen: p.field_accepted ?? null,
+        url: p.abgeordnetenwatch_url ? sicheresLink(p.abgeordnetenwatch_url, "https://www.abgeordnetenwatch.de/") : null,
+      })),
+      abgeordnete,
+    }),
+  };
+}
+
+// ---------- Lobbyregister (Deutscher Bundestag, API V2) ----------
+// Den aktuell gültigen öffentlichen API-Key nennt der Bundestag auf seiner Open-Data-Seite. Er wird
+// bei jedem Lauf dort gelesen. LOBBY_KEY (Secret) hat Vorrang, z. B. ein persönlicher, dauerhafter Key.
+// Personenbezogene Angaben (Kontakte, Adressen, Namen betrauter Personen) werden nie übernommen,
+// nur Zahlen. Bei natürlichen Personen, die selbst eingetragen sind, steht der Name wie im Register.
+//
+// v1/lobbyregister/index.json (Free): { quelle, stand, anzahl, organisationen, personen, betraut, ausgabenMin,
+//   geschaeftsjahr, top: [Eintrag], neu: [Eintrag] }
+// v1/lobbyregister/analyse.json (Pro): { quelle, stand, themen, arten, klassen, konzentration, seitenwechsel,
+//   vorhaben, vorgaenge: { "<DIP-Vorgang>": ["R00…", …] } }
+// v1/lobbyregister/eintraege.json (Pro): { quelle, stand, arten: [name], themen: [name], eintraege: [Kompakt] }
+// Eintrag: { nr, name, art, natuerlich, ort, seit, ausgabenVon, ausgabenBis, jahr, vze, betraut, seitenwechsler,
+//   mitgliedschaften, themen: [name], vorhaben, stellungnahmen, oeffentlich }
+// Kompakt (alle Einträge, klein gehalten): wie Eintrag, aber art und themen als Index in "arten" und "themen",
+//   Felder mit null, 0 oder false fehlen. Der Link zum Register ist immer …/suche/<nr>.
+const LOBBY_API = "https://api.lobbyregister.bundestag.de/rest/v2/registerentries";
+const LOBBY_INFO = "https://www.lobbyregister.bundestag.de/informationen-und-hilfe/open-data-1049716";
+
+async function lobbyKey() {
+  if (process.env.LOBBY_KEY) return process.env.LOBBY_KEY;
+  const text = textVon(await holeText(LOBBY_INFO));
+  const key = /API-Key lautet:?\s*([A-Za-z0-9]{20,})/.exec(text)?.[1];
+  if (!key) throw new Error("Öffentlicher API-Key des Lobbyregisters nicht gefunden");
+  return key;
+}
+
+function lobbyEintrag(r) {
+  const li = r.lobbyistIdentity ?? {};
+  const natuerlich = li.identity === "NATURAL";
+  const name = natuerlich
+    ? [`${li.firstName ?? ""} ${li.lastName ?? ""}`.replace(/\s+/g, " ").trim(), li.companyName ? `(${li.companyName.trim()})` : ""].filter(Boolean).join(" ")
+    : String(li.name ?? "").trim();
+  const personen = [...(li.entrustedPersons ?? []), ...(li.legalRepresentatives ?? [])];
+  const gesehen = new Set();
+  const wechsler = [];
+  for (const p of personen) {
+    const kennung = `${p.firstName ?? ""}|${p.lastName ?? ""}`;
+    if (gesehen.has(kennung)) continue;
+    gesehen.add(kennung);
+    if (p.recentGovernmentFunctionPresent) wechsler.push(p.recentGovernmentFunction);
+  }
+  if (natuerlich && li.recentGovernmentFunctionPresent) wechsler.push(li.recentGovernmentFunction);
+  const fin = r.financialExpenses ?? {};
+  const projekte = r.regulatoryProjects?.regulatoryProjects ?? [];
+  return {
+    eintrag: {
+      nr: r.registerNumber,
+      name,
+      art: r.activitiesAndInterests?.activity?.de ?? null,
+      natuerlich,
+      ort: natuerlich ? null : (li.address?.city ?? null),
+      seit: r.accountDetails?.firstPublicationDate?.slice(0, 10) ?? null,
+      ausgabenVon: fin.financialExpensesEuro?.from ?? null,
+      ausgabenBis: fin.financialExpensesEuro?.to ?? null,
+      jahr: fin.relatedFiscalYearEnd?.slice(0, 4) ?? null,
+      vze: r.employeesInvolvedInLobbying?.employeeFTE ?? null,
+      betraut: li.entrustedPersonsCount ?? (li.entrustedPersons ?? []).length,
+      seitenwechsler: wechsler.length,
+      mitgliedschaften: li.membershipsCount ?? (li.memberships ?? []).length,
+      themen: (r.activitiesAndInterests?.fieldsOfInterest ?? []).map((t) => t.code).filter(Boolean),
+      vorhaben: r.regulatoryProjects?.regulatoryProjectsCount ?? projekte.length,
+      stellungnahmen: r.statements?.statementsCount ?? 0,
+      oeffentlich: r.publicAllowances?.publicAllowancesPresent === true,
+    },
+    themenNamen: (r.activitiesAndInterests?.fieldsOfInterest ?? []).map((t) => [t.code, t.de]),
+    wechsler,
+    projekte,
+  };
+}
+
+async function jobLobbyregister() {
+  const key = await lobbyKey();
+  const kopf = { authorization: `ApiKey ${key}` };
+  const roh = [];
+  let url = `${LOBBY_API}?format=json`;
+  let stand = null;
+  let gesamt = null;
+  for (let seite = 0; seite < 400 && url; seite++) {
+    const d = JSON.parse(await holeText(url, { accept: "application/json", timeout: 90000, versuche: 3, kopf }));
+    stand ??= d.sourceDate ?? null;
+    gesamt ??= d.totalResultCount ?? null;
+    const liste = d.results ?? [];
+    for (const r of liste) roh.push(lobbyEintrag(r));
+    if (!liste.length || !d.nextUrl) break;
+    url = sicheresLink(d.nextUrl, LOBBY_API);
+    if (url && !url.startsWith("https://api.lobbyregister.bundestag.de/")) url = null;
+  }
+  if (roh.length < 1000) throw new Error(`Nur ${roh.length} Einträge im Lobbyregister`);
+  if (gesamt && roh.length < gesamt * 0.95) throw new Error(`Unvollständig: ${roh.length} von ${gesamt}`);
+
+  const eintraege = roh.map((x) => x.eintrag).filter((e) => e.nr && e.name);
+  const themenNamen = Object.fromEntries(roh.flatMap((x) => x.themenNamen));
+  const von = (e) => e.ausgabenVon ?? 0;
+  const summe = eintraege.reduce((s, e) => s + von(e), 0);
+  const nachAusgaben = [...eintraege].sort((a, b) => von(b) - von(a) || a.name.localeCompare(b.name, "de"));
+  const jahre = new Map();
+  for (const e of eintraege) if (e.jahr) jahre.set(e.jahr, (jahre.get(e.jahr) ?? 0) + 1);
+  const geschaeftsjahr = [...jahre.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? null;
+
+  // Analyse: Themen und Arten
+  const gruppe = (schluessel) => {
+    const m = new Map();
+    for (const e of eintraege) {
+      for (const k of schluessel(e)) {
+        if (!k) continue;
+        const g = m.get(k) ?? { eintraege: 0, ausgabenMin: 0 };
+        g.eintraege++;
+        g.ausgabenMin += von(e);
+        m.set(k, g);
+      }
+    }
+    return [...m.entries()].sort((a, b) => b[1].ausgabenMin - a[1].ausgabenMin || b[1].eintraege - a[1].eintraege);
+  };
+  const themen = gruppe((e) => e.themen).map(([code, g]) => ({ code, name: themenNamen[code] ?? code, ...g }));
+  const arten = gruppe((e) => [e.art]).map(([name, g]) => ({ name, ...g }));
+
+  // Ausgabenklassen und Konzentration
+  const grenzen = [0, 50_000, 100_000, 500_000, 1_000_000, 5_000_000, Infinity];
+  const klassen = grenzen.slice(0, -1).map((g, i) => ({
+    von: g, bis: Number.isFinite(grenzen[i + 1]) ? grenzen[i + 1] : null,
+    eintraege: eintraege.filter((e) => von(e) >= g && von(e) < grenzen[i + 1]).length,
+  }));
+  const anteil = (n) => (summe ? nachAusgaben.slice(0, n).reduce((s, e) => s + von(e), 0) / summe : 0);
+  const konzentration = { top10: anteil(10), top50: anteil(50), top100: anteil(100), summe };
+
+  // Seitenwechsel: Personen, die kürzlich in Regierung, Verwaltung oder Parlament tätig waren
+  const behoerden = new Map();
+  let wechselPersonen = 0;
+  for (const x of roh) {
+    for (const w of x.wechsler) {
+      wechselPersonen++;
+      const fa = w?.federalAdministration;
+      const name = fa?.supremeFederalAuthorityShort || fa?.supremeFederalAuthority || w?.type?.de || "Sonstige";
+      behoerden.set(name, (behoerden.get(name) ?? 0) + 1);
+    }
+  }
+  const seitenwechsel = {
+    personen: wechselPersonen,
+    eintraege: eintraege.filter((e) => e.seitenwechsler > 0).length,
+    behoerden: [...behoerden.entries()].map(([name, personen]) => ({ name, personen })).sort((a, b) => b.personen - a.personen).slice(0, 15),
+  };
+
+  // Regelungsvorhaben: Welche Gesetzgebungsvorgänge (DIP) nennen die meisten Interessenvertreter?
+  const vorgaenge = new Map();
+  for (const x of roh) {
+    for (const p of x.projekte) {
+      for (const d of p.printedMatters ?? []) {
+        const dip = /\/(\d+)\/?$/.exec(d.projectUrl ?? "")?.[1];
+        if (!dip) continue;
+        const v = vorgaenge.get(dip) ?? { dip, titel: d.title ?? p.title ?? "", drucksache: d.printingNumber ?? null, nr: new Set() };
+        v.nr.add(x.eintrag.nr);
+        vorgaenge.set(dip, v);
+      }
+    }
+  }
+  const vorhaben = [...vorgaenge.values()]
+    .map((v) => ({ dip: v.dip, titel: v.titel, drucksache: v.drucksache, eintraege: v.nr.size }))
+    .sort((a, b) => b.eintraege - a.eintraege)
+    .slice(0, 30);
+
+  const quelleStand = { stand };
+  // Für Free (top, neu) mit Themennamen, für die ganze Liste kompakt
+  const lesbar = (e) => ({ ...e, themen: e.themen.map((c) => themenNamen[c] ?? c) });
+  const artListe = [...new Set(eintraege.map((e) => e.art).filter(Boolean))].sort((a, b) => a.localeCompare(b, "de"));
+  const themenListe = Object.keys(themenNamen).sort((a, b) => themenNamen[a].localeCompare(themenNamen[b], "de"));
+  const artIdx = new Map(artListe.map((a, i) => [a, i]));
+  const themaIdx = new Map(themenListe.map((c, i) => [c, i]));
+  const kompakt = (e) => {
+    const k = { ...e, art: e.art ? artIdx.get(e.art) : null, themen: e.themen.map((c) => themaIdx.get(c)).filter((i) => i !== undefined) };
+    for (const [f, w] of Object.entries(k)) if (w === null || w === 0 || w === false || (Array.isArray(w) && !w.length)) delete k[f];
+    return k;
+  };
+  return {
+    "v1/lobbyregister/index.json": body("lobbyregister", {
+      ...quelleStand,
+      anzahl: eintraege.length,
+      organisationen: eintraege.filter((e) => !e.natuerlich).length,
+      personen: eintraege.filter((e) => e.natuerlich).length,
+      betraut: eintraege.reduce((s, e) => s + (e.betraut ?? 0), 0),
+      ausgabenMin: summe,
+      geschaeftsjahr,
+      top: nachAusgaben.slice(0, 10).map(lesbar),
+      neu: [...eintraege].sort((a, b) => String(b.seit ?? "").localeCompare(String(a.seit ?? ""))).slice(0, 10).map(lesbar),
+    }),
+    "v1/lobbyregister/analyse.json": body("lobbyregister", {
+      ...quelleStand,
+      themen, arten, klassen, konzentration, seitenwechsel, vorhaben,
+      vorgaenge: Object.fromEntries([...vorgaenge.values()].map((v) => [v.dip, [...v.nr]])),
+    }),
+    "v1/lobbyregister/eintraege.json": body("lobbyregister", {
+      ...quelleStand, arten: artListe, themen: themenListe.map((c) => themenNamen[c]), eintraege: nachAusgaben.map(kompakt),
+    }),
+  };
+}
+
 // ---------- Hinweis-Box der App ----------
 // Wird von Hand in hinweis.json (im Hauptordner des Repos) gepflegt und bei jedem Lauf übernommen.
 // Format: { "aktiv": true, "farbe": "gruen" | "gelb" | "rot", "titel": "…", "text": "…", "link": "https://…", "linkText": "…", "bis": "2026-12-24T18:00:00+01:00" }
@@ -1295,6 +1786,10 @@ function jobs() {
   liste.push({ id: "laender", quelle: "eurostatRegional", alleMinuten: 360, run: jobLaender });
   liste.push({ id: "migration", quelle: "eurostat", alleMinuten: 720, run: jobMigration, signatur: `migration-1?${MIGRATION_FILTER}&seit=${MIGRATION_SEIT}` });
   if (process.env.DIP_KEY) liste.push({ id: "dip", quelle: "dip", alleMinuten: 360, run: jobDip });
+  if (process.env.DIP_KEY) liste.push({ id: "gesetze", quelle: "dip", alleMinuten: 180, run: jobGesetze, signatur: "gesetze-1" });
+  liste.push({ id: "wahlkreise", quelle: "bundeswahlleiterin", alleMinuten: 10080, run: jobWahlkreise, signatur: "wahlkreise-1" });
+  liste.push({ id: "abgeordnete", quelle: "abgeordnetenwatch", alleMinuten: 360, run: jobAbgeordnete, signatur: "abgeordnete-1" });
+  liste.push({ id: "lobbyregister", quelle: "lobbyregister", alleMinuten: 1440, run: jobLobbyregister, signatur: "lobby-1" });
   return liste;
 }
 
@@ -1310,6 +1805,8 @@ function statischeDateien() {
         "v1/spenden/index.json", "v1/spenden/{jahr}.json", "v1/eurostat/index.json", "v1/eurostat/{preset}.json",
         "v1/weltbank/index.json", "v1/weltbank/{preset}.json", "v1/abgeordnetenwatch/bundestag.json", "v1/dip/ordnungsrufe.json", "v1/parlament.json",
         "v1/laender.json", "v1/wahlen.json", "v1/migration.json", "v1/hinweis.json",
+        "v1/gesetze.json", "v1/wahlkreise.json", "v1/abgeordnete/bundestag.json",
+        "v1/lobbyregister/index.json", "v1/lobbyregister/analyse.json", "v1/lobbyregister/eintraege.json",
       ],
     }),
     "v1/nachrichten/index.json": j({ feeds: Object.entries(FEEDS).map(([id, f]) => ({ id, name: f.name, url: f.seite })) }),
