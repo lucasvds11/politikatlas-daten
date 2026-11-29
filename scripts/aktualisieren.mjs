@@ -22,7 +22,6 @@ const QUELLEN = {
   bundestag: { name: "Deutscher Bundestag – Großspenden an Parteien (PartG § 25)", url: "https://www.bundestag.de/parlament/praesidium/parteienfinanzierung/fundstellen50000", lizenz: null, lizenzUrl: null },
   eurostat: { name: "Eurostat", url: "https://ec.europa.eu/eurostat", lizenz: null, lizenzUrl: null },
   weltbank: { name: "Weltbank", url: "https://data.worldbank.org/", lizenz: "CC BY 4.0", lizenzUrl: "https://creativecommons.org/licenses/by/4.0/" },
-  abgeordnetenwatch: { name: "abgeordnetenwatch.de", url: "https://www.abgeordnetenwatch.de/api", lizenz: null, lizenzUrl: null },
   dip: { name: "DIP – Deutscher Bundestag", url: "https://search.dip.bundestag.de/api/v1/swagger-ui/", lizenz: null, lizenzUrl: null },
   bundestagStammdaten: { name: "Deutscher Bundestag – Stammdaten aller Abgeordneten seit 1949", url: "https://www.bundestag.de/services/opendata", lizenz: null, lizenzUrl: null },
   bundeswahlleiterin: { name: "Die Bundeswahlleiterin – Wahlkreisergebnisse", url: "https://www.bundeswahlleiterin.de/bundestagswahlen/", lizenz: "Datenlizenz Deutschland – Namensnennung – Version 2.0", lizenzUrl: "https://www.govdata.de/dl-de/by-2-0" },
@@ -455,48 +454,6 @@ export async function jobMigration() {
       stand: zu.js.updated ?? null,
       reihen,
       herkunft: { DE: herkunft },
-    }),
-  };
-}
-
-// abgeordnetenwatch steht hinter einem CDN, das Anfragen aus Rechenzentren (z. B. GitHub Actions)
-// zeitweise mit 403 abweist. Deshalb: Parlament und Wahlperiode aus dem letzten Lauf merken, sodass
-// normalerweise nur eine Anfrage nötig ist, und bei 403 mit Pause wiederholen.
-const AW_IDS = join(CACHE, "abgeordnetenwatch_ids.json");
-
-const aw = async (pfad) => JSON.parse(await holeText(`https://www.abgeordnetenwatch.de/api/v2/${pfad}`,
-  { accept: "application/json", versuche: 4, wiederhole403: true, timeout: 60000 }));
-
-/** Parlamente, Bundestag und aktuelle Wahlperiode bei abgeordnetenwatch (aus dem Zwischenspeicher, monatlich geprüft) */
-async function awPeriode() {
-  let gemerkt = null;
-  try { gemerkt = JSON.parse(await readFile(AW_IDS, "utf8")); } catch { /* erster Lauf */ }
-
-  let parlamente = gemerkt?.parlamente;
-  let bt = gemerkt?.bundestag;
-  let aktuell = gemerkt?.wahlperiode;
-  // Einmal im Monat neu nachsehen, ob eine neue Wahlperiode begonnen hat
-  const veraltet = !gemerkt?.geprueft || Date.now() - Date.parse(gemerkt.geprueft) > 30 * 864e5;
-  if (!bt || !aktuell || veraltet) {
-    parlamente = ((await aw("parliaments?range_end=100")).data ?? []).map((p) => ({ id: p.id, label: p.label }));
-    bt = parlamente.find((p) => p.label === "Bundestag");
-    if (!bt) throw new Error("Bundestag bei abgeordnetenwatch nicht gefunden");
-    const perioden = (await aw(`parliament-periods?parliament=${bt.id}&type=legislature&range_end=30`)).data ?? [];
-    aktuell = [...perioden].sort((a, b) => String(b.start_date_period ?? "").localeCompare(String(a.start_date_period ?? "")))[0];
-    if (!aktuell) throw new Error("Keine Wahlperiode gefunden");
-    await schreibe(CACHE, "abgeordnetenwatch_ids.json", JSON.stringify({ parlamente, bundestag: bt, wahlperiode: aktuell, geprueft: new Date().toISOString() }));
-  }
-  return { parlamente, bt, aktuell };
-}
-
-async function jobAbgeordnetenwatch() {
-  const { parlamente, bt, aktuell } = await awPeriode();
-  const abstimmungen = (await aw(`polls?field_legislature=${aktuell.id}&sort_by=field_poll_date&sort_direction=desc&range_end=100`)).data ?? [];
-  return {
-    "v1/abgeordnetenwatch/bundestag.json": body("abgeordnetenwatch", {
-      parlamente: (parlamente ?? []).map((p) => ({ id: p.id, label: p.label })),
-      bundestag: { id: bt.id, wahlperiode: aktuell },
-      abstimmungen,
     }),
   };
 }
@@ -1880,7 +1837,6 @@ function jobs() {
     { id: "dawum", quelle: "dawum", alleMinuten: 30, run: jobDawum },
     ...Object.keys(FEEDS).map((id) => ({ id: `news:${id}`, quelle: FEEDS[id].name, alleMinuten: 30, run: jobNachrichten(id) })),
     { id: "faktenchecks", quelle: "bundestakt", alleMinuten: 60, run: jobFaktenchecks },
-    { id: "abgeordnetenwatch", quelle: "abgeordnetenwatch", alleMinuten: 360, run: jobAbgeordnetenwatch, signatur: "aw-2" },
     ...Object.keys(EUROSTAT).map((id) => ({ id: `eurostat:${id}`, quelle: "eurostat", alleMinuten: 720, run: jobEurostat(id), signatur: `${EUROSTAT[id].dataset}?${EUROSTAT[id].filter}` })),
     ...Object.keys(WELTBANK).map((id) => ({ id: `weltbank:${id}`, quelle: "weltbank", alleMinuten: 1440, run: jobWeltbank(id), signatur: WELTBANK[id].code })),
   ];
@@ -1909,7 +1865,7 @@ function statischeDateien() {
         "v1/status.json", "v1/umfragen/index.json", "v1/umfragen/{parlament}.json", "v1/umfragen/{parlament}-alle.json",
         "v1/nachrichten/index.json", "v1/nachrichten/{feed}.json", "v1/faktenchecks.json",
         "v1/spenden/index.json", "v1/spenden/{jahr}.json", "v1/eurostat/index.json", "v1/eurostat/{preset}.json",
-        "v1/weltbank/index.json", "v1/weltbank/{preset}.json", "v1/abgeordnetenwatch/bundestag.json", "v1/dip/ordnungsrufe.json", "v1/parlament.json",
+        "v1/weltbank/index.json", "v1/weltbank/{preset}.json", "v1/dip/ordnungsrufe.json", "v1/parlament.json",
         "v1/laender.json", "v1/wahlen.json", "v1/migration.json", "v1/hinweis.json",
         "v1/gesetze.json", "v1/wahlkreise.json", "v1/abgeordnete/bundestag.json",
         "v1/lobbyregister/index.json", "v1/lobbyregister/analyse.json", "v1/lobbyregister/eintraege.json",
