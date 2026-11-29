@@ -618,7 +618,7 @@ function fraktionKurz(n) {
   if (/christlich|cdu|csu/.test(t)) return "CDU/CSU";
   if (/sozialdemokrat|spd/.test(t)) return "SPD";
   if (/alternative für|afd/.test(t)) return "AfD";
-  if (/grüne|gruene|bündnis 90/.test(t)) return "Grüne";
+  if (/grüne|gruene|bündnis 90|bü90|b90/.test(t)) return "Grüne";
   if (/freie demokrat|fdp/.test(t)) return "FDP";
   if (/wagenknecht|bsw/.test(t)) return "BSW";
   return String(n).replace(/^(Fraktion|Gruppe)\s+(der|des|die)?\s*/i, "").trim() || null;
@@ -1439,108 +1439,208 @@ async function jobWahlkreise() {
   };
 }
 
-// ---------- Abgeordnete und ihr Abstimmungsverhalten (abgeordnetenwatch) ----------
+// ---------- Abgeordnete und ihr Abstimmungsverhalten (Deutscher Bundestag) ----------
+// abgeordnetenwatch weist Anfragen aus Rechenzentren ab (HTTP 403). Deshalb alles direkt vom Bundestag:
+// - Namentliche Abstimmungen: Liste auf bundestag.de, je Abstimmung eine XLSX-Datei mit jeder Stimme
+// - Wahlkreis, Landesliste und Mandatsart: Stammdaten aller Abgeordneten (auch für Listenabgeordnete
+//   steht dort der Wahlkreis, in dem sie kandidiert haben)
+// Wer aktuell im Bundestag sitzt, ergibt sich aus der neuesten Abstimmung (dort steht jedes Mitglied,
+// auch wer nicht abgestimmt hat). So sind Nachrücker und Ausgeschiedene aktuell, auch wenn die
+// Stammdaten älter sind.
+//
 // v1/abgeordnete/bundestag.json:
 // { quelle, wahlperiode: { id, label }, stand,
-//   abstimmungen: [{ id, titel, datum, angenommen, url }]   (neueste zuerst)
-//   abgeordnete: [{ id, politiker, name, fraktion, wahlkreis, wahlkreisName, liste, listenplatz, mandat, seit, url, stimmen }] }
+//   abstimmungen: [{ id, titel, datum, angenommen, ja, nein, enthalten, url }]   (neueste zuerst)
+//   abgeordnete: [{ id, name, fraktion, wahlkreis, wahlkreisName, liste, mandat, url, stimmen }] }
 // stimmen: ein Zeichen je Abstimmung in derselben Reihenfolge wie "abstimmungen":
 //   j = ja, n = nein, e = enthalten, a = nicht abgegeben, - = (noch) kein Mandat
 //   Großbuchstabe = anders als die Mehrheit der eigenen Fraktion
-// Stimmen je Abstimmung werden zwischengespeichert, abgeschlossene Abstimmungen ändern sich nicht.
-const AW_STIMMEN = join(CACHE, "abgeordnetenwatch_stimmen.json");
-const STIMMEN_BUDGET = 40;
+// Die Stimmen je Abstimmung werden zwischengespeichert, abgeschlossene Abstimmungen ändern sich nicht.
+const BT_STIMMEN = join(CACHE, "bundestag_stimmen.json");
+const BT_LISTE = "https://www.bundestag.de/ajax/filterlist/de/parlament/plenum/abstimmung/liste/462112-462112";
+const BT_STIMMEN_BUDGET = 60;
 
-const STIMM_CODE = { yes: "j", no: "n", abstain: "e", no_show: "a" };
+// Ortszusätze wie "Müller (Braunschweig)" stehen in den Stammdaten in einem eigenen Feld
+const namensSchluessel = (nachname, vorname) =>
+  `${slug(String(nachname ?? "").replace(/\s*\([^)]*\)/g, ""))}|${slug(String(vorname ?? "").split(/\s+/)[0] ?? "")}`;
+
+/** Liest die erste Tabelle einer XLSX-Datei als Liste von Objekten (Kopfzeile = Schlüssel) */
+function xlsxZeilen(buf) {
+  const geteilt = (() => {
+    try {
+      return [...dateiAusZip(buf, "sharedstrings.xml").toString("utf8").matchAll(/<si>([\s\S]*?)<\/si>/g)]
+        .map((m) => entit([...m[1].matchAll(/<t[^>]*>([\s\S]*?)<\/t>/g)].map((t) => t[1]).join("")));
+    } catch {
+      return [];
+    }
+  })();
+  const blatt = dateiAusZip(buf, "sheet1.xml").toString("utf8");
+  const zeilen = [];
+  for (const r of blatt.matchAll(/<row\b[^>]*>([\s\S]*?)<\/row>/g)) {
+    const zeile = {};
+    for (const c of r[1].matchAll(/<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g)) {
+      const spalte = /r="([A-Z]+)\d+"/.exec(c[1])?.[1];
+      if (!spalte) continue;
+      const v = /<v>([\s\S]*?)<\/v>/.exec(c[2] ?? "")?.[1];
+      const inline = /<t[^>]*>([\s\S]*?)<\/t>/.exec(c[2] ?? "")?.[1];
+      if (/t="s"/.test(c[1])) zeile[spalte] = geteilt[Number(v)] ?? "";
+      else if (inline !== undefined) zeile[spalte] = entit(inline);
+      else if (v !== undefined) zeile[spalte] = entit(v);
+    }
+    zeilen.push(zeile);
+  }
+  const kopf = zeilen.shift() ?? {};
+  return zeilen.map((z) => Object.fromEntries(Object.entries(kopf).map(([sp, name]) => [String(name).trim(), z[sp] ?? ""])));
+}
+
+/** Namentliche Abstimmungen der Bundestagsseite, neueste zuerst, bis zum Stichtag */
+async function btAbstimmungsListe(seit) {
+  const liste = [];
+  for (let offset = 0; offset < 1000; offset += 30) {
+    const html = await holeText(`${BT_LISTE}?limit=30&noFilterSet=true&offset=${offset}`, { timeout: 60000, versuche: 3 });
+    const reihen = [...html.matchAll(/<tr\b[\s\S]*?<\/tr>/g)].map((m) => m[0]);
+    if (!reihen.length) break;
+    let zuAlt = false;
+    for (const tr of reihen) {
+      const datum = isoVonLangDatum(textVon(/<td[^>]*>([\s\S]*?)<\/td>/.exec(tr)?.[1] ?? ""));
+      const pdf = /href="([^"]*\/resource\/blob\/(\d+)\/[^"]*\.pdf)"/.exec(tr);
+      const xlsx = /href="([^"]*\.xlsx?)"/.exec(tr)?.[1];
+      const titel = textVon(/<a\b[^>]*\.pdf"[^>]*>\s*<span>([\s\S]*?)<\/span>\s*<span role/.exec(tr)?.[1] ?? "");
+      if (!datum || !xlsx) continue;
+      if (seit && datum < seit) { zuAlt = true; break; }
+      liste.push({
+        id: Number(pdf?.[2] ?? /blob\/(\d+)/.exec(xlsx)?.[1]),
+        datum,
+        titel: titel || "Namentliche Abstimmung",
+        url: pdf ? sicheresLink(pdf[1], "https://www.bundestag.de/") : null,
+        xlsx: sicheresLink(xlsx, "https://www.bundestag.de/"),
+      });
+    }
+    if (zuAlt || reihen.length < 30) break;
+  }
+  return liste.filter((a) => a.xlsx && Number.isFinite(a.id));
+}
+
+const STIMME_SPALTE = [["ja", "j"], ["nein", "n"], ["Enthaltung", "e"], ["ungültig", "a"], ["nichtabgegeben", "a"]];
+
+function btStimmenAus(zeilen) {
+  const stimmen = {};
+  const fraktion = {};
+  const proFraktion = new Map();
+  const summe = { j: 0, n: 0, e: 0 };
+  const namen = {};
+  for (const z of zeilen) {
+    if (!z.Name) continue;
+    const k = namensSchluessel(z.Name, z.Vorname);
+    const code = STIMME_SPALTE.find(([sp]) => Number(z[sp]) === 1)?.[1] ?? "a";
+    const f = fraktionKurz(z["Fraktion/Gruppe"]) ?? "Fraktionslos";
+    stimmen[k] = code;
+    fraktion[k] = f;
+    namen[k] = (z.Bezeichnung || `${z.Vorname} ${z.Name}`).replace(/\s+/g, " ").trim();
+    if (code === "a") continue;
+    summe[code]++;
+    if (!proFraktion.has(f)) proFraktion.set(f, { j: 0, n: 0, e: 0 });
+    proFraktion.get(f)[code]++;
+  }
+  const mehrheit = {};
+  for (const [f, z] of proFraktion) mehrheit[f] = Object.entries(z).sort((a, b) => b[1] - a[1])[0][0];
+  return { stimmen, fraktion, mehrheit, summe, namen };
+}
+
+function stammdatenMitglieder(xml, wp) {
+  const karte = new Map();
+  for (const m of xmlBloecke(xml, "MDB")) {
+    const name = xmlBloecke(m, "NAME").at(-1) ?? "";
+    const nachname = [xmlTag(name, "PRAEFIX"), xmlTag(name, "NACHNAME")].filter(Boolean).join(" ");
+    const vorname = xmlTag(name, "VORNAME");
+    const periode = xmlBloecke(m, "WAHLPERIODE").filter((w) => Number(xmlTag(w, "WP")) === wp).at(-1);
+    if (!periode) continue;
+    const eintrag = {
+      id: Number(xmlTag(m, "ID")),
+      wahlkreis: Number(xmlTag(periode, "WKR_NUMMER")) || null,
+      wahlkreisName: xmlTag(periode, "WKR_NAME") || null,
+      liste: xmlTag(periode, "LISTE") || null,
+      mandat: /direkt/i.test(xmlTag(periode, "MANDATSART")) ? "constituency" : /liste/i.test(xmlTag(periode, "MANDATSART")) ? "list" : null,
+      von: isoVonDeutsch(xmlTag(periode, "MDBWP_VON")),
+    };
+    karte.set(namensSchluessel(xmlTag(name, "NACHNAME"), vorname), eintrag);
+    if (nachname !== xmlTag(name, "NACHNAME")) karte.set(namensSchluessel(nachname, vorname), eintrag);
+  }
+  return karte;
+}
 
 async function jobAbgeordnete() {
-  const { aktuell } = await awPeriode();
-  const heute = new Date().toISOString().slice(0, 10);
+  const { daten } = await holeBytes(await stammdatenUrl());
+  const xml = dekodiereXml(dateiAusZip(daten, ".xml"));
+  const wp = Math.max(...[...xml.matchAll(/<WP>(\d+)<\/WP>/g)].map((m) => Number(m[1])));
+  const stamm = stammdatenMitglieder(xml, wp);
+  const starts = [...stamm.values()].map((s) => s.von).filter(Boolean).sort();
+  const seit = starts[Math.floor(starts.length / 2)] ?? null; // Beginn der Wahlperiode (häufigster Start)
 
-  const mandate = (await aw(`candidacies-mandates?parliament_period=${aktuell.id}&type=mandate&range_end=1000`)).data ?? [];
-  if (mandate.length < 500) throw new Error(`Nur ${mandate.length} Mandate`);
-  const polls = (await aw(`polls?field_legislature=${aktuell.id}&sort_by=field_poll_date&sort_direction=desc&range_end=300`)).data ?? [];
+  const liste = await btAbstimmungsListe(seit);
+  if (!liste.length) throw new Error("Keine namentlichen Abstimmungen gefunden");
 
   let cache = {};
-  try { cache = JSON.parse(await readFile(AW_STIMMEN, "utf8")); } catch { /* erster Lauf */ }
-  // Junge Abstimmungen täglich nachladen, falls abgeordnetenwatch noch nicht alle Stimmen hatte
-  const faellig = polls.filter((p) => {
-    const c = cache[p.id];
-    if (!c) return true;
-    const jung = Date.now() - Date.parse(p.field_poll_date ?? heute) < 14 * 864e5;
-    return jung && Date.now() - Date.parse(c.geholt) > 20 * 3600e3;
-  }).slice(0, STIMMEN_BUDGET);
-
-  for (const p of faellig) {
+  try { cache = JSON.parse(await readFile(BT_STIMMEN, "utf8")); } catch { /* erster Lauf */ }
+  let geholt = 0;
+  for (const a of liste) {
+    if (cache[a.xlsx] || geholt >= BT_STIMMEN_BUDGET) continue;
     try {
-      const votes = (await aw(`votes?poll=${p.id}&range_end=1000`)).data ?? [];
-      const stimmen = {};
-      const proFraktion = new Map();
-      for (const v of votes) {
-        const code = STIMM_CODE[v.vote];
-        if (!code || !v.mandate?.id) continue;
-        stimmen[v.mandate.id] = code;
-        if (code === "a") continue;
-        const f = fraktionKurz(v.fraction?.label?.replace(/\s*\(.*$/, "")) ?? "Fraktionslos";
-        if (!proFraktion.has(f)) proFraktion.set(f, { j: 0, n: 0, e: 0 });
-        proFraktion.get(f)[code]++;
-      }
-      const mehrheit = {};
-      for (const [f, z] of proFraktion) mehrheit[f] = Object.entries(z).sort((a, b) => b[1] - a[1])[0][0];
-      const fraktionVon = {};
-      for (const v of votes) {
-        if (v.mandate?.id) fraktionVon[v.mandate.id] = fraktionKurz(v.fraction?.label?.replace(/\s*\(.*$/, "")) ?? "Fraktionslos";
-      }
-      if (votes.length) cache[p.id] = { geholt: new Date().toISOString(), stimmen, mehrheit, fraktion: fraktionVon };
-      await warte(300);
+      const { daten: buf } = await holeBytes(a.xlsx, { timeout: 60000 });
+      const s = btStimmenAus(xlsxZeilen(buf));
+      if (Object.keys(s.stimmen).length < 300) throw new Error("zu wenige Stimmen");
+      cache[a.xlsx] = s;
+      geholt++;
     } catch (e) {
-      console.warn(`Stimmen ${p.id}: ${e.message}`);
-      break; // CDN sperrt wohl gerade, beim nächsten Lauf weiter
+      console.warn(`Abstimmung ${a.id}: ${e.message}`);
     }
   }
-  await schreibe(CACHE, "abgeordnetenwatch_stimmen.json", JSON.stringify(cache));
+  await schreibe(CACHE, "bundestag_stimmen.json", JSON.stringify(cache));
 
-  const abstimmungen = polls.filter((p) => cache[p.id]);
-  const abgeordnete = mandate
-    .filter((m) => !m.end_date || m.end_date >= heute)
-    .map((m) => {
-      const ed = m.electoral_data ?? {};
-      const wk = /^(\d+)\s*-\s*(.*?)\s*\(/.exec(ed.constituency?.label ?? "");
-      const liste = /^Landesliste\s+(.*?)\s*\(/.exec(ed.electoral_list?.label ?? "")?.[1] ?? null;
-      const mitglied = (m.fraction_membership ?? []).find((f) => !f.valid_until) ?? m.fraction_membership?.at(-1);
-      const stimmen = abstimmungen.map((p) => {
-        const c = cache[p.id];
-        const code = c.stimmen[m.id];
-        if (!code) return "-";
-        const eigene = c.fraktion?.[m.id];
-        const abweichung = code !== "a" && eigene && eigene !== "Fraktionslos" && c.mehrheit[eigene] && c.mehrheit[eigene] !== code;
-        return abweichung ? code.toUpperCase() : code;
-      }).join("");
-      return {
-        id: m.id,
-        politiker: m.politician?.id ?? null,
-        name: m.politician?.label ?? m.label.replace(/\s*\(.*$/, ""),
-        fraktion: fraktionKurz(mitglied?.fraction?.label?.replace(/\s*\(.*$/, "")) ?? "Fraktionslos",
-        wahlkreis: wk ? Number(wk[1]) : null,
-        wahlkreisName: wk ? wk[2] : null,
-        liste,
-        listenplatz: ed.list_position ?? null,
-        mandat: ed.mandate_won ?? null,
-        seit: m.start_date ?? null,
-        url: m.politician?.abgeordnetenwatch_url ? sicheresLink(m.politician.abgeordnetenwatch_url, "https://www.abgeordnetenwatch.de/") : null,
-        stimmen,
-      };
-    })
-    .sort((a, b) => a.name.localeCompare(b.name, "de"));
+  const abstimmungen = liste.filter((a) => cache[a.xlsx]);
+  if (!abstimmungen.length) throw new Error("Keine Abstimmung auswertbar");
+
+  // Mitglieder: alle aus der neuesten Abstimmung
+  const neueste = cache[abstimmungen[0].xlsx];
+  const landName = Object.fromEntries(PARLAMENTE.map((p) => [p.kuerzel, p.name]));
+  const abgeordnete = Object.keys(neueste.stimmen).map((k) => {
+    const s = stamm.get(k);
+    const stimmen = abstimmungen.map((a) => {
+      const c = cache[a.xlsx];
+      const code = c.stimmen[k];
+      if (!code) return "-";
+      const f = c.fraktion[k];
+      const abweichung = code !== "a" && f && f !== "Fraktionslos" && c.mehrheit[f] && c.mehrheit[f] !== code;
+      return abweichung ? code.toUpperCase() : code;
+    }).join("");
+    return {
+      id: s?.id ?? null,
+      name: neueste.namen[k],
+      fraktion: neueste.fraktion[k],
+      wahlkreis: s?.wahlkreis ?? null,
+      wahlkreisName: s?.wahlkreisName ?? null,
+      liste: s?.liste ? (landName[s.liste] ?? s.liste) : null,
+      mandat: s?.mandat ?? null,
+      url: null,
+      stimmen,
+    };
+  }).sort((a, b) => a.name.localeCompare(b.name, "de"));
+
+  const ohneStamm = abgeordnete.filter((a) => a.id === null).length;
+  // Nachrücker, die noch nicht in den Stammdaten stehen, bekommen eine negative Kennung
+  abgeordnete.forEach((a, i) => { a.id ??= -(i + 1); });
+  if (ohneStamm > 60) throw new Error(`${ohneStamm} Abgeordnete ohne Stammdaten – Namensabgleich prüfen`);
 
   return {
-    "v1/abgeordnete/bundestag.json": body("abgeordnetenwatch", {
-      wahlperiode: { id: aktuell.id, label: aktuell.label },
+    "v1/abgeordnete/bundestag.json": body("bundestagStammdaten", {
+      wahlperiode: { id: wp, label: `${wp}. Wahlperiode` },
       stand: new Date().toISOString(),
-      abstimmungen: abstimmungen.map((p) => ({
-        id: p.id, titel: p.label, datum: p.field_poll_date ?? null, angenommen: p.field_accepted ?? null,
-        url: p.abgeordnetenwatch_url ? sicheresLink(p.abgeordnetenwatch_url, "https://www.abgeordnetenwatch.de/") : null,
-      })),
+      abstimmungen: abstimmungen.map((a) => {
+        const { j, n, e } = cache[a.xlsx].summe;
+        // Einfache Mehrheit. Bei Grundgesetzänderungen gilt Zwei-Drittel, dort kein Urteil.
+        const angenommen = /grundgesetz/i.test(a.titel) ? null : j > n;
+        return { id: a.id, titel: a.titel, datum: a.datum, angenommen, ja: j, nein: n, enthalten: e, url: a.url };
+      }),
       abgeordnete,
     }),
   };
@@ -1553,7 +1653,7 @@ async function jobAbgeordnete() {
 // nur Zahlen. Bei natürlichen Personen, die selbst eingetragen sind, steht der Name wie im Register.
 //
 // v1/lobbyregister/index.json (Free): { quelle, stand, anzahl, organisationen, personen, betraut, ausgabenMin,
-//   geschaeftsjahr, top: [Eintrag], neu: [Eintrag] }
+//   ausgabenMedian, arten: [{ name, eintraege }], geschaeftsjahr, top: [Eintrag], neu: [Eintrag] }
 // v1/lobbyregister/analyse.json (Pro): { quelle, stand, themen, arten, klassen, konzentration, seitenwechsel,
 //   vorhaben, vorgaenge: { "<DIP-Vorgang>": ["R00…", …] } }
 // v1/lobbyregister/eintraege.json (Pro): { quelle, stand, arten: [name], themen: [name], eintraege: [Kompakt] }
@@ -1726,6 +1826,12 @@ async function jobLobbyregister() {
       personen: eintraege.filter((e) => e.natuerlich).length,
       betraut: eintraege.reduce((s, e) => s + (e.betraut ?? 0), 0),
       ausgabenMin: summe,
+      // Die Hälfte der Einträge meldet höchstens so viel (Obergrenze der Spanne)
+      ausgabenMedian: (() => {
+        const w = eintraege.map((e) => e.ausgabenBis ?? e.ausgabenVon).filter((x) => x !== null && x !== undefined).sort((a, b) => a - b);
+        return w.length ? w[Math.floor(w.length / 2)] : null;
+      })(),
+      arten: arten.map((g) => ({ name: g.name, eintraege: g.eintraege })).sort((a, b) => b.eintraege - a.eintraege),
       geschaeftsjahr,
       top: nachAusgaben.slice(0, 10).map(lesbar),
       neu: [...eintraege].sort((a, b) => String(b.seit ?? "").localeCompare(String(a.seit ?? ""))).slice(0, 10).map(lesbar),
@@ -1788,7 +1894,7 @@ function jobs() {
   if (process.env.DIP_KEY) liste.push({ id: "dip", quelle: "dip", alleMinuten: 360, run: jobDip });
   if (process.env.DIP_KEY) liste.push({ id: "gesetze", quelle: "dip", alleMinuten: 180, run: jobGesetze, signatur: "gesetze-1" });
   liste.push({ id: "wahlkreise", quelle: "bundeswahlleiterin", alleMinuten: 10080, run: jobWahlkreise, signatur: "wahlkreise-1" });
-  liste.push({ id: "abgeordnete", quelle: "abgeordnetenwatch", alleMinuten: 360, run: jobAbgeordnete, signatur: "abgeordnete-1" });
+  liste.push({ id: "abgeordnete", quelle: "bundestagStammdaten", alleMinuten: 360, run: jobAbgeordnete, signatur: "abgeordnete-2" });
   liste.push({ id: "lobbyregister", quelle: "lobbyregister", alleMinuten: 1440, run: jobLobbyregister, signatur: "lobby-1" });
   return liste;
 }
