@@ -49,6 +49,12 @@ const EUROSTAT = {
   industrieproduktion: { dataset: "sts_inpr_m", filter: "freq=M&indic_bt=PRD&nace_r2=B-D&s_adj=CA&unit=PCH_SM", einheit: "% zum Vorjahresmonat", takt: "M" },
   verbrauchervertrauen: { dataset: "ei_bsco_m", filter: "freq=M&indic=BS-CSMCI&s_adj=SA&unit=BAL", einheit: "Saldo, saisonbereinigt", takt: "M" },
   jugendarbeitslosigkeit: { dataset: "une_rt_m", filter: "freq=M&s_adj=SA&age=Y_LT25&unit=PC_ACT&sex=T", einheit: "% der unter 25-Jährigen", takt: "M" },
+  immobilienpreise: { dataset: "prc_hpi_q", filter: "freq=Q&purchase=TOTAL&unit=RCH_A", einheit: "% zum Vorjahresquartal", takt: "Q" },
+  // Jahreswerte (takt "A"): Zeiträume "2025"
+  armut: { dataset: "ilc_peps01n", filter: "freq=A&unit=PC&age=TOTAL&sex=T", einheit: "% der Bevölkerung", takt: "A" },
+  geburtenrate: { dataset: "demo_find", filter: "freq=A&indic_de=TOTFERRT", einheit: "Kinder je Frau", takt: "A" },
+  hochschulabschluss: { dataset: "edat_lfse_03", filter: "freq=A&unit=PC&sex=T&age=Y25-34&isced11=ED5-8", einheit: "% der 25- bis 34-Jährigen", takt: "A" },
+  "fruehe-schulabgaenger": { dataset: "edat_lfse_14", filter: "freq=A&unit=PC&sex=T&wstatus=POP&age=Y18-24", einheit: "% der 18- bis 24-Jährigen", takt: "A" },
 };
 
 const WELTBANK = {
@@ -275,9 +281,12 @@ const jobEurostat = (id) => async () => {
   const d = new Date();
   d.setUTCDate(1);
   d.setUTCMonth(d.getUTCMonth() - 60);
-  const seit = p.takt === "M"
-    ? `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`
-    : `${d.getUTCFullYear()}-Q${Math.floor(d.getUTCMonth() / 3) + 1}`;
+  // Monat und Quartal: fünf Jahre zurück, Jahreswerte: zehn Jahre
+  const seit = p.takt === "A"
+    ? String(new Date().getUTCFullYear() - 10)
+    : p.takt === "M"
+      ? `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`
+      : `${d.getUTCFullYear()}-Q${Math.floor(d.getUTCMonth() / 3) + 1}`;
   const url = `https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/${p.dataset}?format=JSON&lang=EN&${p.filter}&sinceTimePeriod=${seit}`;
   const js = JSON.parse(await holeText(url, { timeout: 60000 }));
 
